@@ -1,0 +1,202 @@
+# Reusable release: semver tag -> GHCR image (linux/amd64 + arm64) + GitHub Release binaries.
+# Consumers: agent-* / probe-* repos with cmd/version.go and a root Dockerfile.
+name: Go workload release
+
+on:
+  workflow_call:
+    inputs:
+      workload_kind:
+        description: "agent or probe (selects fluid/agents/core vs fluid/probes/core replace path)"
+        required: true
+        type: string
+      binary_name:
+        description: "Release asset base name (e.g. confluence-probe, fluid-agent-aws)"
+        required: true
+        type: string
+      main_package:
+        description: "Go package path to build (usually ./cmd)"
+        required: false
+        type: string
+        default: "./cmd"
+      core_repository:
+        description: "GitHub repo slug for shared core (e.g. fluid-pub/probe-core)"
+        required: true
+        type: string
+      core_ref:
+        description: "Git ref for core checkout (tag/branch/SHA). Empty = same tag as release, else develop"
+        required: false
+        type: string
+        default: ""
+      go_version:
+        required: false
+        type: string
+        default: "1.23"
+      image_repository:
+        description: "GHCR image without tag (default ghcr.io/<owner>/<repo>)"
+        required: false
+        type: string
+        default: ""
+      dockerfile_path:
+        required: false
+        type: string
+        default: "./Dockerfile"
+      docker_build_context:
+        required: false
+        type: string
+        default: "."
+      publish_linux_arm64_binary:
+        description: "Also attach linux/arm64 binary to GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        run: |
+          ref="${GITHUB_REF_NAME}"
+          if [ -z "${ref}" ]; then
+            echo "GITHUB_REF_NAME is empty (expected tag push)" >&2
+            exit 1
+          fi
+          file="cmd/version.go"
+          if [ ! -f "${file}" ]; then
+            echo "Missing ${file}" >&2
+            exit 1
+          fi
+          from_go="$(sed -n 's/^[[:space:]]*var[[:space:]]*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${file}" | head -n 1)"
+          if [ -z "${from_go}" ]; then
+            echo "Could not parse var Version in ${file}" >&2
+            exit 1
+          fi
+          if [ "${from_go}" != "${ref}" ]; then
+            echo "Tag ${ref} does not match cmd/version.go (${from_go})" >&2
+            exit 1
+          fi
+          echo "version=${ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve core ref
+        id: core_ref
+        run: |
+          if [ -n "${{ inputs.core_ref }}" ]; then
+            echo "ref=${{ inputs.core_ref }}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "ref=${{ steps.version.outputs.version }}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout shared core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ steps.core_ref.outputs.ref }}
+          path: core
+
+      - name: Align go.mod replace for CI layout
+        run: |
+          kind="${{ inputs.workload_kind }}"
+          case "${kind}" in
+            agent) mod="fluid/agents/core" ;;
+            probe) mod="fluid/probes/core" ;;
+            *)
+              echo "workload_kind must be agent or probe, got: ${kind}" >&2
+              exit 1
+              ;;
+          esac
+          go mod edit -replace "${mod}=./core"
+          go mod download
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache-dependency-path: go.sum
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Build linux binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          pkg="${{ inputs.main_package }}"
+          name="${{ inputs.binary_name }}"
+          ldflags="-s -w -X main.Version=${VERSION}"
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "${ldflags}" -o "dist/${name}-linux-amd64" "${pkg}"
+          if [ "${{ inputs.publish_linux_arm64_binary }}" = "true" ]; then
+            GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags "${ldflags}" -o "dist/${name}-linux-arm64" "${pkg}"
+          fi
+          (cd dist && sha256sum *) > dist/SHA256SUMS.txt
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: image
+        run: |
+          if [ -n "${{ inputs.image_repository }}" ]; then
+            repo="${{ inputs.image_repository }}"
+          else
+            owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+            name="$(echo "${GITHUB_REPOSITORY}" | cut -d/ -f2 | tr '[:upper:]' '[:lower:]')"
+            repo="ghcr.io/${owner}/${name}"
+          fi
+          echo "repository=${repo}" >> "${GITHUB_OUTPUT}"
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=${{ steps.version.outputs.version }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.docker_build_context }}
+          file: ${{ inputs.dockerfile_path }}
+          push: true
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            BINARY_NAME=${{ inputs.binary_name }}
+            VERSION=${{ steps.version.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Prepare release asset list
+        id: assets
+        run: |
+          list="dist/${{ inputs.binary_name }}-linux-amd64"$'\n'"dist/SHA256SUMS.txt"
+          if [ "${{ inputs.publish_linux_arm64_binary }}" = "true" ]; then
+            list="${list}"$'\n'"dist/${{ inputs.binary_name }}-linux-arm64"
+          fi
+          {
+            echo "files<<EOF"
+            echo "${list}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: ${{ steps.assets.outputs.files }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

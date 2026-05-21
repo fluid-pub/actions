@@ -1,0 +1,21 @@
+# Copy to .github/workflows/release-on-semver-tag.yml in agent-* / probe-* repos.
+name: Release on semver tag
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    uses: fluid-pub/actions/.github/workflows/go-workload-release.yml@v1
+    with:
+      workload_kind: probe
+      binary_name: REPLACE_BINARY_NAME
+      core_repository: fluid-pub/probe-core
+      # core_ref: leave empty to use the same semver tag as this repo

@@ -1,0 +1,86 @@
+# Reusable CI for Go agents and probes (PR + develop/main).
+name: Go workload CI
+
+on:
+  workflow_call:
+    inputs:
+      workload_kind:
+        description: "agent or probe"
+        required: true
+        type: string
+      core_repository:
+        description: "GitHub repo slug for shared core (e.g. fluid-pub/probe-core)"
+        required: true
+        type: string
+      core_ref:
+        description: "Git ref for core checkout"
+        required: false
+        type: string
+        default: "develop"
+      go_version:
+        required: false
+        type: string
+        default: "1.23"
+      main_package:
+        required: false
+        type: string
+        default: "./cmd"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout shared core
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.core_repository }}
+          ref: ${{ inputs.core_ref }}
+          path: core
+
+      - name: Align go.mod replace for CI layout
+        run: |
+          kind="${{ inputs.workload_kind }}"
+          case "${kind}" in
+            agent) mod="fluid/agents/core" ;;
+            probe) mod="fluid/probes/core" ;;
+            *)
+              echo "workload_kind must be agent or probe, got: ${kind}" >&2
+              exit 1
+              ;;
+          esac
+          go mod edit -replace "${mod}=./core"
+          go mod download
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache-dependency-path: go.sum
+
+      - name: Verify formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run tests
+        run: go test ./...
+
+      - name: Build smoke (linux amd64)
+        run: |
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ${{ inputs.main_package }}
+
+  ci-gate:
+    needs: [test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when test job failed or was cancelled
+        run: |
+          result="${{ needs.test.result }}"
+          if [ "${result}" = "failure" ] || [ "${result}" = "cancelled" ]; then
+            echo "test job: ${result}" >&2
+            exit 1
+          fi
+          echo "CI gate passed"
