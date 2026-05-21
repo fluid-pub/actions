@@ -1,59 +1,65 @@
 # fluid-pub/actions
 
-Reusable GitHub Actions workflows for **Fluid execution agents** and **probes**. Publish this repository to GitHub as **`fluid-pub/actions`**, then tag **`v1`** (and later `v2`, …) so consumers can pin:
+Central GitHub Actions catalog for **Fluid execution agents** (`agent-*`) and **probes** (`probe-*`). Workload repositories stay thin: they call reusable workflows here instead of copying build, Docker, and release logic.
+
+Pin the catalog with a **moving major tag** on this repository (today `v1`):
 
 ```yaml
 uses: fluid-pub/actions/.github/workflows/go-workload-release.yml@v1
 ```
 
-## Workflows
+Workload repositories publish with **semver tags without a `v` prefix** (`0.1.0`, `0.2.3-rc.1`). That is separate from the catalog tag above.
 
-| Workflow | Trigger | Purpose |
-|----------|---------|---------|
-| [`go-workload-ci.yml`](.github/workflows/go-workload-ci.yml) | `workflow_call` | `go test`, `gofmt` check, linux amd64 smoke build |
-| [`go-workload-release.yml`](.github/workflows/go-workload-release.yml) | `workflow_call` | Semver tag → GHCR image (`linux/amd64` + `linux/arm64`) + GitHub Release binaries |
+## Reusable workflows
 
-Release contract (same as control plane):
+| Workflow | Invocation | Role |
+|----------|------------|------|
+| [`go-workload-ci.yml`](.github/workflows/go-workload-ci.yml) | `workflow_call` | Tests, `gofmt` check, linux/amd64 compile smoke on PRs and `develop` |
+| [`go-workload-release.yml`](.github/workflows/go-workload-release.yml) | `workflow_call` | On workload semver tag: GHCR image (amd64 + arm64), GitHub Release binary and checksums |
+| [`validate.yml`](.github/workflows/validate.yml) | push / PR | YAML sanity check for workflow definitions in this repo |
 
-- Git tag **without** `v` prefix, e.g. `0.1.20`, optional prerelease `0.1.20-rc.1`
-- Tag must equal `var Version = "..."` in [`cmd/version.go`](../probes/core/version/version.go) next to `cmd/main.go`
+### Release inputs (workload repos)
 
-## Consumer repository layout
+Callers pass `workload_kind` (`agent` | `probe`), `binary_name`, `core_repository` (`fluid-pub/agent-core` or `fluid-pub/probe-core`), and optionally `core_ref`, `image_repository`, `main_package`. See workflow `inputs` in [`go-workload-release.yml`](.github/workflows/go-workload-release.yml).
 
-Each **`agent-*`** / **`probe-*`** repo (public) should contain:
+The release job fails if `github.ref_name` does not match `var Version = "..."` in `cmd/version.go` (contract documented in [`fluid/probes/core/version`](../probes/core/version/version.go) and the agents equivalent).
 
-1. **Git submodule** `core/` → `fluid-pub/agent-core` or `fluid-pub/probe-core`
-2. `go.mod` with `replace fluid/.../core => ./core` (the release workflow rewrites this for CI)
-3. Root **`Dockerfile`** (from [`templates/Dockerfile.go-workload`](templates/Dockerfile.go-workload))
-4. **`.dockerignore`** (from [`templates/dockerignore.go-workload`](templates/dockerignore.go-workload))
-5. Thin callers under `.github/workflows/` (see [`templates/`](templates/))
+## Adopting in a workload repository
 
-Copy [`templates/consumer-release-on-semver-tag.yml`](templates/consumer-release-on-semver-tag.yml) and [`templates/consumer-ci.yml`](templates/consumer-ci.yml), then set `workload_kind`, `binary_name`, and `core_repository`.
+A public `agent-*` or `probe-*` repository typically contains:
 
-## Release outputs
+- Submodule **`core/`** pointing at `fluid-pub/agent-core` or `fluid-pub/probe-core`, with `replace fluid/.../core => ./core` in `go.mod` (CI rewrites the replace path for checkout layout).
+- Root **`Dockerfile`** and **`.dockerignore`** derived from [`templates/Dockerfile.go-workload`](templates/Dockerfile.go-workload) and [`templates/dockerignore.go-workload`](templates/dockerignore.go-workload).
+- Caller workflows under `.github/workflows/` — start from [`templates/consumer-ci.yml`](templates/consumer-ci.yml) and [`templates/consumer-release-on-semver-tag.yml`](templates/consumer-release-on-semver-tag.yml), then set `binary_name` and `workload_kind`.
 
-For tag `X.Y.Z` on repo `probe-confluence`:
+Example release caller:
 
-| Output | Location |
-|--------|----------|
-| Container image | `ghcr.io/fluid-pub/probe-confluence:X.Y.Z` (+ `X.Y`, digest multi-arch) |
-| Binary | GitHub Release asset `confluence-probe-linux-amd64` |
-| Checksums | GitHub Release `SHA256SUMS.txt` |
+```yaml
+jobs:
+  release:
+    uses: fluid-pub/actions/.github/workflows/go-workload-release.yml@v1
+    with:
+      workload_kind: probe
+      binary_name: confluence-probe
+      core_repository: fluid-pub/probe-core
+```
 
-Helm [`fluid-workload`](../charts/fluid-workload/) installs the GHCR image; bare-metal installs download assets from **GitHub Releases** (no `releases.fluid.pub`).
+Monorepo copies of the same templates also live under [`code/agents/_template`](../agents/_template/) and [`code/probes/_template`](../probes/_template/) while modules are split onto GitHub.
 
-## Tag permissions (organization)
+## Published artifacts (per workload tag)
 
-Public agent/probe repositories use a **repository ruleset** (Terraform: [`infrastructure/github`](../../infrastructure/github/)) so only members of the **`release-managers`** team can create semver tags. Everyone else can still open PRs on `develop`.
+For semver tag `X.Y.Z` on repository `fluid-pub/probe-confluence`:
 
-Add usernames via `release_manager_usernames` in a local `terraform.tfvars` (not committed).
+| Artifact | Where |
+|----------|--------|
+| OCI image | `ghcr.io/fluid-pub/probe-confluence:X.Y.Z` (also `X.Y`, multi-arch digest) |
+| Binary | GitHub Release: `{binary_name}-linux-amd64` |
+| Integrity | GitHub Release: `SHA256SUMS.txt` |
 
-## First-time operator checklist
+Kubernetes deployments consume the image via chart [`fluid-workload`](../charts/fluid-workload/). Host installs pull release assets from GitHub; there is no `releases.fluid.pub` mirror.
 
-1. Push this tree to `fluid-pub/actions` on GitHub.
-2. Create tag **`v1`** on `actions` (moving tag policy: prefer new minor tags for breaking workflow changes).
-3. `terraform apply` in `infrastructure/github` (repo + rulesets + public visibility).
-4. Initialize `core` submodule in each workload repo; align `probe-core` / `agent-core` tags with workload tags when releasing.
-5. Push semver tag on a workload repo only after `cmd/version.go` matches.
+## Tag governance
 
-Monorepo templates live under [`code/probes/_template`](../probes/_template/) and [`code/agents/_template`](../agents/_template/) until each module is split to its own GitHub repository.
+Organization Terraform ([`infrastructure/github`](../../infrastructure/github/)) configures **repository rulesets** on public workload repos (and this catalog): only **semver-shaped** tag names, and only **`release-managers`** (plus org admins) may create them. Membership is managed with `release_manager_usernames` in operator `terraform.tfvars`.
+
+Bumping the catalog (`v2`, …) is a deliberate change on **this** repository; bumping a probe or agent is a normal **`X.Y.Z`** tag on that workload repo after updating `cmd/version.go`.
