@@ -19,6 +19,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/workload /usr/local/bin/workload
+# Probes: ship schema.yml at the same semver as the image (required for RAG validation).
+COPY config/schema.yml /etc/fluid/config/schema.yml
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/workload"]
 CMD ["-config", "/etc/fluid/config/config.yaml"]
